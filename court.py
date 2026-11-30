@@ -70,7 +70,7 @@ CORNER_ORDER = ["far-left", "far-right", "near-right", "near-left"]
 
 
 class Court:
-    #Maps betwn image pixels and court meters using the 4 outer corners
+    #Maps betwn image pixels and court meters using the 4 INNER corners
 
     def __init__(self, sport, image_corners):
         if sport not in COURTS:
@@ -83,9 +83,11 @@ class Court:
         self.net_y = self.length / 2
 
         self.image_corners = np.array(image_corners, dtype=np.float32).reshape(4, 2)
-        court_corners = np.array([[0, 0], [self.width, 0],
-                                  [self.width, self.length], [0, self.length]],
-                                 dtype=np.float32)
+        court_corners = np.array([[0.46, self.net_y + 1.98], 
+                                  [self.width - 0.46, self.net_y + 1.98],
+                                  [self.width - 0.46, self.length - 0.76], 
+                                  [0.46, self.length - 0.76]],
+                                 dtype=np.float32) #change to work for only badminton INNER 4 corners for now 
         # image -> court (meters) and back
         self.H = cv2.getPerspectiveTransform(self.image_corners, court_corners)
         self.H_inv = np.linalg.inv(self.H)
@@ -150,9 +152,16 @@ class Court:
         def to_px(pt):
             return (int((pt[0] + margin_m) * px_per_m), int((pt[1] + margin_m) * px_per_m))
 
-        for a, b in self.lines:
-            cv2.line(canvas, to_px(a), to_px(b), (255, 255, 255), 2, cv2.LINE_AA)
+        self.draw_lines(canvas, to_px)
         return canvas, to_px
+
+    def draw_lines(self, canvas, to_px):
+        #White court lines on a top-down map; the net is a thick black line sticking out past the sidelines
+        for a, b in self.lines:
+            if a[1] == b[1] == self.net_y:
+                continue
+            cv2.line(canvas, to_px(a), to_px(b), (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.line(canvas, to_px((-0.3, self.net_y)), to_px((self.width + 0.3, self.net_y)), (0, 0, 0), 4, cv2.LINE_AA)
 
 
 #calibration helpers
@@ -180,7 +189,7 @@ def parse_corners_arg(text):
 
 
 def calibrate_interactive(frame):
-    #Click the 4 OUTER court corners in order: far-left, far-right, near-right, near-left.
+    #Click the 4 INNER court corners in order: far-left, far-right, near-right, near-left.
     #r = reset, Enter/space = confirm, Esc = quit.
     pts = []
     win = "Click court corners (far-left, far-right, near-right, near-left)"

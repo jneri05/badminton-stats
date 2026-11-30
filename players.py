@@ -67,30 +67,43 @@ class YoloDetector:
         return out
 
 
+HOG_WINDOW = (48, 96)     # our own detector looks for smaller people than OpenCV's 64x128: far-side players are small
+HOG_SHRINK = 0.75         # a HOG window is bigger than the person in it (the person fills about 3/4 of it)
+
+
+def make_hog(win=HOG_WINDOW):
+    return cv2.HOGDescriptor(win, (16, 16), (8, 8), (8, 8), 9)
+
+
 class HogDetector:
-    #Classical HOG + SVM people detector (proposal baseline)."""
+    #Classical HOG + SVM people detector (proposal baseline).
+    #Without svm_path: OpenCV's built-in detector, trained on pedestrians in street scenes.
+    #With svm_path: an SVM trained on players on a badminton court by train_hog_svm.py.
 
     def __init__(self, svm_path=None, scale=1.05, hit_threshold=0.0):
-        self.hog = cv2.HOGDescriptor()
         if svm_path:
-            coef = np.load(svm_path)          # produced by train_hog_svm.py
-            self.hog.setSVMDetector(coef.astype(np.float32))
+            self.hog = make_hog()
+            self.hog.setSVMDetector(np.load(svm_path).astype(np.float32))
+            self.max_side = 1440
         else:
+            self.hog = cv2.HOGDescriptor()
             self.hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+            self.max_side = 960           # larger images did not help OpenCV's detector, only made it slower
         self.scale = scale
         self.hit_threshold = hit_threshold
 
-    def detect(self, image, max_side=960):
-        # HOG is slow on 4K phone footage, so run on a downscaled copy
+    def detect(self, image):
+        # HOG is slow on big phone footage, so run on a downscaled copy
         h, w = image.shape[:2]
-        s = min(1.0, max_side / max(h, w))
+        s = min(1.0, self.max_side / max(h, w))
         small = cv2.resize(image, None, fx=s, fy=s) if s < 1 else image
         rects, weights = self.hog.detectMultiScale(small, hitThreshold=self.hit_threshold,
                                                    winStride=(8, 8), padding=(8, 8),
                                                    scale=self.scale)
         out = []
         for (x, y, bw, bh), wgt in zip(rects, np.array(weights).flatten()):
-            out.append({"box": [int(x / s), int(y / s), int(bw / s), int(bh / s)],
+            nw, nh = bw * HOG_SHRINK, bh * HOG_SHRINK            # window -> person (so the feet point is right)
+            out.append({"box": [int((x + (bw - nw) / 2) / s), int((y + (bh - nh) / 2) / s), int(nw / s), int(nh / s)],
                         "conf": float(wgt), "label": "person"})
         return out
 

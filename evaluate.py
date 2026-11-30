@@ -116,6 +116,7 @@ def birdie_metrics(pred_rows, gt_rows, tol_px=10.0):
 
 
 def landing_metrics(rallies, gt_rows, fps, max_dt_s=1.0):
+    rallies = [r for r in rallies if r.get("landing_x_m") is not None]     # landings the pipeline could not trust are None
     errs = []
     for g in gt_rows:
         gf = int(g["frame"])

@@ -228,3 +228,32 @@ __marimo__/
 # model files 
 *.onnx
 *.pt
+output/
+
+#outputs
+output/
+*_corners.json
+labeling/
+labeling_export/
+gt/
+*_predict.csv
+out_motion/
+out_tn/
+out_main/
+experiments/
+
+# personal data dont commit these
+out_*/
+report_assets/
+yolov5su.*
+tracknet.onnx
+
+# scripts for our report
+tools/
+
+# crops and background tiles made for training the HOG SVM (private footage)
+data/
+
+# model weights are downloaded from the release, not stored in git
+weights/*
+!weights/hog_svm.npy

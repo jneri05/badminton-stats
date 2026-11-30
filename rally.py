@@ -4,45 +4,126 @@
 - split the birdie track into rallies
 - find hits (sharp direction change next to a player)
   * landing position of each rally (last seen birdie point -> court meters)
-  * shot speed and shot type (smash / clear / drop / net / lift / drive)
-
-Why landings & shot ends use the GROUND plane only:
-the homography maps the floor, so it is only valid where the birdie touches the
-floor (landing) or at a player's feet (hit / receive position). Mid-air birdie
-pixels are never pushed through the homography.
+  * shot speed (average ground speed between two hits)
 """
 import numpy as np
 
 MPS_TO_MPH = 2.23694
 
-# Badminton heuristics (meters from the net, m/s, arc = height / court pixel length).
-# Tune these on your annotated validation videos.
-SHOT_RULES = {
-    "net_zone": 2.2,         # within this distance of the net = front court
-    "rear_zone": 4.2,        # beyond this distance of the net = rear court
-    "smash_speed": 16.0,     # avg horizontal speed (m/s) for a smash
-    "drive_speed": 9.0,
-    "flat_arc": 0.12,        # arc below this = flat trajectory
-    "high_arc": 0.30,        # arc above this = high trajectory
+# A rally is a stretch of time in which the shuttle is FLYING. All thresholds are in seconds or in
+# frame heights, so they do not depend on resolution or frame rate. Defaults were tuned on one 2.6 min doubles
+# video (11 rallies); check them on yours with evaluate.py --rally-gt.
+RALLY_PARAMS = {
+    "window_s": 0.25,        # the shuttle must travel at least `min_travel` within this time to count as flying
+    "min_travel": 0.03,      # in frame heights (about 32 px on 1080p). A dot sitting on the floor or a player never does
+    "gap_bridge_s": 1.0,     # gaps shorter than this never end a rally (shuttle hidden by a body or the net)
+    "gap_end_s": 3.0,        # gaps longer than this always end it (nobody picks a shuttle up and serves in 3 s)
+    "players_active": 0.2,   # between the two, the rally continues only if players are still moving this fast
+                             # (body heights per second; a weak signal on our footage: rallies and idle handling overlap)
+    "min_flight_s": 1.0,     # a rally needs at least this much flying time (shortest real rallies, 2-3 s, can fall below)
 }
+MAX_SHOT_MPS = 100.0         # average speed of a shot above this (about 224 mph) is a tracking error, not a shot
+MIN_SHOT_S = 0.15            # no real shot flies for less than this: two hits closer together are one hit seen twice
 
 
-def segment_rallies(birdie, fps, gap_s=1.0, min_len_s=0.6):
-    """birdie: list (per frame) of (x, y, status) or None. Returns [(start, end)]."""
-    gap, min_len = int(gap_s * fps), int(min_len_s * fps)
-    rallies, start, last_seen = [], None, None
-    for f, b in enumerate(birdie):
-        if b is None or b[2] != "seen":
+def _flying_frames(birdie, fps, frame_h, p):
+    #True for frames lying inside a span where the shuttle moved at least min_travel within window_s
+    n = len(birdie)
+    seen = np.array([b is not None and b[2] == "seen" for b in birdie])
+    idx = np.flatnonzero(seen)
+    moving = np.zeros(n, bool)
+    w = max(2, int(round(p["window_s"] * fps)))
+    prev = np.searchsorted(idx, idx - w, side="right") - 1     # last seen frame at least w frames earlier
+    for k, f in enumerate(idx):
+        j = prev[k]
+        if j < 0 or f - idx[j] > 3 * w:
             continue
-        if start is None:
+        d = np.hypot(birdie[f][0] - birdie[idx[j]][0], birdie[f][1] - birdie[idx[j]][1]) / frame_h
+        if d >= p["min_travel"]:
+            moving[idx[j]:f + 1] = True
+    return moving, seen
+
+
+def _player_activity(players, fps, n):
+    #Body-heights per second that the tracked players' boxes move (median over players), per frame; NaN = unknown
+    w = max(1, int(round(0.5 * fps)))
+    hist = {}
+    for f, ps in (players or {}).items():
+        for q in ps:
+            if q.get("coasted"):
+                continue
+            x, y, bw, bh = q["box"]
+            hist.setdefault(q["id"], {})[f] = (x + bw / 2, y + bh / 2, bh)
+    per = [[] for _ in range(n)]
+    for d in hist.values():
+        for f, (cx, cy, bh) in d.items():
+            g = d.get(f - w)
+            if g is not None and f < n:
+                per[f].append(np.hypot(cx - g[0], cy - g[1]) / max(bh, 1) / (w / fps))
+    return np.array([np.median(v) if v else np.nan for v in per])
+
+
+def _on_player(pt, players_at_frame, pad=0.08):
+    #True if the pixel lies on a tracked player's body (box grown a little). A shuttle there is held, being hit,
+    #or hidden behind the player, or the "shuttle" is really white clothing: it cannot be a shuttle on the floor.
+    for q in players_at_frame or []:
+        x, y, w, h = q["box"]
+        if x - pad * w <= pt[0] <= x + w * (1 + pad) and y - pad * h <= pt[1] <= y + h * (1 + pad):
+            return True
+    return False
+
+
+def _resting_point(birdie, end, fps, frame_h):
+    #A shuttle that has just landed usually lies still for a moment before someone picks it up. If the tracker
+    #sees a still cluster right after the last flying frame, close to where the flight ended, that is the landing
+    #on the floor itself (not a mid-air point). Returns the (x, y) pixel or None.
+    pts = np.array([[birdie[f][0], birdie[f][1]]
+                    for f in range(end + 1, min(len(birdie), end + int(2.5 * fps)))
+                    if birdie[f] is not None and birdie[f][2] == "seen"])
+    if len(pts) < 3 or birdie[end] is None:
+        return None
+    c = np.median(pts, axis=0)
+    spread = float(np.median(np.hypot(*(pts - c).T)))
+    if spread > 0.03 * frame_h or np.hypot(*(c - np.array(birdie[end][:2]))) > 0.25 * frame_h:
+        return None
+    return c
+
+
+def segment_rallies(birdie, fps, players=None, frame_h=None, params=None):
+    """birdie: per-frame list of (x, y, status) or None. Returns [(start, end)] frame ranges.
+    The rally ends when the shuttle has stopped flying for a while: not seen at all (hidden / picked up) or lying still.
+    Short gaps are bridged; in the in-between range the players decide: still running around = rally goes on,
+    standing or walking = it is over."""
+    p = {**RALLY_PARAMS, **(params or {})}
+    frame_h = frame_h or 1080
+    n = len(birdie)
+    moving, seen = _flying_frames(birdie, fps, frame_h, p)
+    act = _player_activity(players, fps, n)
+    idx = np.flatnonzero(moving)
+    if len(idx) == 0:
+        return []
+    runs, start, prev = [], idx[0], idx[0]
+    for f in idx[1:]:
+        gap = (f - prev) / fps
+        if gap <= p["gap_bridge_s"]:
+            keep = True
+        elif gap <= p["gap_end_s"]:
+            a = act[prev:f]
+            keep = bool(np.isfinite(a).any() and np.nanmedian(a) >= p["players_active"])
+        else:
+            keep = False
+        if not keep:
+            runs.append((start, prev))
             start = f
-        elif f - last_seen > gap:
-            rallies.append((start, last_seen))
-            start = f
-        last_seen = f
-    if start is not None:
-        rallies.append((start, last_seen))
-    return [(s, e) for s, e in rallies if e - s >= min_len]
+        prev = f
+    runs.append((start, prev))
+    out = []
+    for s_, e_ in runs:
+        if moving[s_:e_ + 1].sum() / fps < p["min_flight_s"]:
+            continue
+        s2, e2 = np.flatnonzero(seen[s_:e_ + 1])[[0, -1]]      # trim to frames where the shuttle was really seen
+        out.append((int(s_ + s2), int(s_ + e2)))
+    return out
 
 
 def _trajectory(birdie, s, e):
@@ -141,6 +222,12 @@ def detect_hits(frames, traj, seen, players, fps, min_angle=50.0):
         near = [g for g in runs if g[0] - k <= i <= g[1] + k + 1]
         moved.append((near[0][0] + near[0][1]) // 2 if near else i)
     hits = sorted(set(moved))
+    min_shot = max(2, int(round(MIN_SHOT_S * fps)))
+    kept = []
+    for h in hits:
+        if not kept or h - kept[-1] >= min_shot:
+            kept.append(h)
+    hits = kept
 
     # the serve / first contact is usually hidden by the server's body, so the rally's
     # first tracked point starts a shot without a detected hit
@@ -150,52 +237,49 @@ def detect_hits(frames, traj, seen, players, fps, min_angle=50.0):
     return hits, serve_added
 
 
-def _arc(points, court):
-    #How far the flight bulges ABOVE the straight line between its ends
-    a, b = points[0], points[-1]
-    ab = b - a
-    n = np.linalg.norm(ab)
-    if n < 1e-6 or len(points) < 3:
-        return 0.0
-    normal = np.array([ab[1], -ab[0]]) / n
-    if normal[1] > 0:                    # make the normal point UP in the image
-        normal = -normal
-    heights = (points - a) @ normal
-    return float(max(0.0, heights.max()) / max(court.image_length_px, 1.0))
+def _drop_repeated_landings(rallies, shots, frame_h, radius=0.04, min_repeats=2):
+    #Real landings are scattered all over the court. If other rallies "land" within about 40 px of the same
+    #pixel, it is a fixed look-alike (floor glare, a line junction), so none of them is trusted.
+    valid = [r for r in rallies if r["landing_valid"]]
+    for r in valid:
+        near = sum(1 for o in valid if o is not r and
+                   np.hypot(o["landing_px_x"] - r["landing_px_x"], o["landing_px_y"] - r["landing_px_y"]) < radius * frame_h)
+        if near >= min_repeats:
+            r.update(landing_valid=False, landing_x_m=None, landing_y_m=None, landing_side=None, landing_in=None,
+                     landing_confidence="none", landing_kind="repeated spot", final_shot_speed_mph=None)
+            for s in shots:
+                if s["rally"] == r["rally"] and s["ends_rally"]:
+                    s["speed_plausible"] = False
 
 
-def classify_shot(start_d, end_d, speed, arc, rules=SHOT_RULES):
-    #start_d / end_d are distances from the net in meters
-    if start_d <= rules["net_zone"] and end_d <= rules["net_zone"] + 0.5:
-        return "net shot"
-    if start_d >= rules["rear_zone"] - 0.7:
-        if speed >= rules["smash_speed"] and arc <= rules["high_arc"]:
-            return "smash"
-        if end_d >= rules["rear_zone"] and arc >= rules["high_arc"]:
-            return "clear"
-        if end_d <= rules["net_zone"] + 0.5:
-            return "drop"
-    if start_d <= rules["net_zone"] + 1.0 and end_d >= rules["rear_zone"] and arc >= rules["flat_arc"]:
-        return "lift"
-    if arc <= rules["flat_arc"] and speed >= rules["drive_speed"]:
-        return "drive"
-    return "other"
-
-
-def analyse(birdie, players, court, fps, game="doubles", classify=True, frame_h=None):
+def analyse(birdie, players, court, fps, game="doubles", frame_h=None):
     #birdie: per-frame list; players: {frame: [ {id, court, box}, ... ]}
     rallies_out, shots_out = [], []
-    for r_idx, (s, e) in enumerate(segment_rallies(birdie, fps), start=1):
+    for r_idx, (s, e) in enumerate(segment_rallies(birdie, fps, players, frame_h), start=1):
         frames, traj, seen = _trajectory(birdie, s, e)
         hits, serve_added = detect_hits(frames, traj, seen, players, fps)
 
-        #landing (end of rally)
-        land_img = traj[-1]
+        #landing (end of rally). The floor homography is only valid where the shuttle is ON the floor, so a
+        #landing is accepted only if one of the last tracked points (within 1 s of the end) maps to somewhere
+        #on or just around the court. A shuttle last seen high in the air maps to nonsense (hundreds of meters).
+        land_img, landing_valid, landing_kind, landing_frame = traj[-1], False, "none", e
+        rest = _resting_point(birdie, e, fps, frame_h or 1080)
+        if (rest is not None and court.inside(court.to_court([rest])[0], margin=1.5, back_margin=2.5)
+                and not _on_player(rest, players.get(e + 1))):
+            land_img, landing_valid, landing_kind, landing_frame = rest, True, "resting", e + 1
+        else:
+            for k in range(len(traj) - 1, max(-1, len(traj) - 1 - int(round(fps))), -1):
+                m = max(3, int(round(0.1 * fps)))
+                descending = k >= m and traj[k][1] - traj[k - m][1] > 0     # image y grows downward
+                if (seen[k] and descending and court.inside(court.to_court([traj[k]])[0], margin=1.5, back_margin=2.5)
+                        and not _on_player(traj[k], players.get(int(frames[k])))):
+                    land_img, landing_valid, landing_kind, landing_frame = traj[k], True, "last seen in flight", int(frames[k])
+                    break
         land_court = court.to_court([land_img])[0]
         tail = traj[-max(3, int(0.1 * fps)):]
         falling = (tail[-1][1] - tail[0][1]) > 0        # moving down in the image
-        landed_in = court.is_in(land_court, game)
-        land_side = court.side(land_court)
+        landed_in = court.is_in(land_court, game) if landing_valid else None
+        land_side = court.side(land_court) if landing_valid else None
 
         #shots between hits 
         # who hit each shot
@@ -241,12 +325,7 @@ def analyse(birdie, players, court, fps, game="doubles", classify=True, frame_h=
             dur = (f1 - f0) / fps
             dist = float(np.linalg.norm(end_c - start_c))
             speed = dist / dur if dur > 0 else 0.0
-            arc = _arc(traj[h:end_i + 1], court)
-            if frame_h and any(birdie[f] is not None and birdie[f][1] < 0.04 * frame_h
-                               for f in range(f0, f1 + 1)):
-                arc = max(arc, 1.0)      # went out of the top of the frame = very high
-            start_d, end_d = court.dist_from_net(start_c), court.dist_from_net(end_c)
-            shot_type = classify_shot(start_d, end_d, speed, arc) if classify else "shot"
+            plausible = speed <= MAX_SHOT_MPS and not (is_last and not landing_valid)
 
             rally_shots.append({
                 "rally": r_idx, "shot": len(rally_shots) + 1,
@@ -256,11 +335,12 @@ def analyse(birdie, players, court, fps, game="doubles", classify=True, frame_h=
                 "end_x_m": round(float(end_c[0]), 2), "end_y_m": round(float(end_c[1]), 2),
                 "duration_s": round(dur, 3), "distance_m": round(dist, 2),
                 "avg_speed_mps": round(speed, 2), "avg_speed_mph": round(speed * MPS_TO_MPH, 1),
-                "arc": round(arc, 3), "type": shot_type, "ends_rally": is_last,
+                "ends_rally": is_last,
+                "speed_plausible": bool(plausible),
             })
 
         last = rally_shots[-1] if rally_shots else None
-        if landed_in:
+        if landing_valid and landed_in:
             point_to = "near" if land_side == "far" else "far"
         else:
             point_to = ("far" if last["hitter_side"] == "near" else "near") if last else None
@@ -269,13 +349,16 @@ def analyse(birdie, players, court, fps, game="doubles", classify=True, frame_h=
             "rally": r_idx, "start_frame": s, "end_frame": e,
             "start_time_s": round(s / fps, 2), "duration_s": round((e - s) / fps, 2),
             "num_shots": len(rally_shots),
-            "landing_x_m": round(float(land_court[0]), 2),
-            "landing_y_m": round(float(land_court[1]), 2),
-            "landing_side": land_side, "landing_in": bool(landed_in),
-            "landing_confidence": "high" if falling else "low",
-            "final_shot_type": last["type"] if last else None,
-            "final_shot_speed_mph": last["avg_speed_mph"] if last else None,
+            "landing_valid": bool(landing_valid),
+            "landing_x_m": round(float(land_court[0]), 2) if landing_valid else None,
+            "landing_y_m": round(float(land_court[1]), 2) if landing_valid else None,
+            "landing_side": land_side, "landing_in": bool(landed_in) if landing_valid else None,
+            "landing_confidence": (("high" if (falling or landing_kind == "resting") else "low") if landing_valid else "none"),
+            "landing_kind": landing_kind, "landing_frame": int(landing_frame),
+            "landing_px_x": round(float(land_img[0]), 1), "landing_px_y": round(float(land_img[1]), 1),
+            "final_shot_speed_mph": last["avg_speed_mph"] if last and last["speed_plausible"] else None,
             "point_to_side": point_to,
         })
         shots_out += rally_shots
+    _drop_repeated_landings(rallies_out, shots_out, frame_h or 1080)
     return rallies_out, shots_out

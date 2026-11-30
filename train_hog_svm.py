@@ -1,13 +1,14 @@
 #Train the classical HOG + SVM player detector (proposal: classical baseline).
 
-#positives/ : cropped images of players (any size, resized to 64x128)
+#positives/ : cropped images of players (any size, resized to 48x96). Leave a margin: the person should fill about
+#             3/4 of the crop, like the window the detector uses.
 #negatives/ : frames or crops with NO players (court, walls, spectators' seats ...)
 
 #Step 1 trains a linear SVM, step 2 runs it on the negatives and retrains with the
 #false positives it finds (hard-negative mining), as described in the proposal.
 
-#python train_hog_svm.py --pos data/positives --neg data/negatives --out hog_svm.npy
-#python main.py --detector hog --hog-svm hog_svm.npy
+#python train_hog_svm.py --pos data/positives --neg data/negatives --out weights/hog_svm.npy
+#python main.py --detector hog --hog-svm weights/hog_svm.npy
 
 import argparse
 import glob
@@ -17,7 +18,9 @@ import random
 import cv2
 import numpy as np
 
-WIN = (64, 128)
+from players import HOG_WINDOW, make_hog
+
+WIN = HOG_WINDOW
 
 
 def images(folder):
@@ -44,7 +47,12 @@ def train(features, labels, C=0.01):
     svm.train(np.array(features, np.float32), cv2.ml.ROW_SAMPLE, np.array(labels, np.int32))
     sv = svm.getSupportVectors()
     rho, _, _ = svm.getDecisionFunction(0)
-    return np.append(sv[0], -rho).astype(np.float32)
+    vec = np.append(sv[0], -rho).astype(np.float32)
+    X, y = np.array(features, np.float32), np.array(labels)
+    scores = X @ vec[:-1] + vec[-1]
+    if scores[y == 1].mean() < scores[y == -1].mean():
+        vec = -vec
+    return vec
 
 
 def main():
@@ -55,7 +63,7 @@ def main():
     p.add_argument("--neg-per-image", type=int, default=10)
     a = p.parse_args()
 
-    hog = cv2.HOGDescriptor()
+    hog = make_hog()
     feats, labels = [], []
     for path in images(a.pos):
         img = cv2.resize(cv2.imread(path), WIN)

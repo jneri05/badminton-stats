@@ -1,18 +1,16 @@
 """
 Birdie detection + tracking.
 
-Candidates can come from three sources, all fed into the same Kalman tracker so
+Candidates come from one of two sources, both fed into the same Kalman tracker so
 the classical and deep approaches can be compared fairly (proposal: classical vs deep):
-- MotionBirdieDetector: 3-frame differencing, small bright blobs
-- YOLO custom class: a fine-tuned YOLO with a "shuttlecock" or "birdie" class
-- TrackNet CSV: output of TrackNet (Frame, Visibility, X, Y)
+- MotionBirdieDetector: 3-frame differencing, small bright blobs (classical)
+- TrackNet: a deep model run in tracknet.py (or its CSV output: Frame, Visibility, X, Y)
 """
 import csv
 
 import cv2
 import numpy as np
 
-BIRDIE_LABELS = ("shuttlecock", "birdie", "shuttle")
 
 
 class MotionBirdieDetector:
@@ -61,24 +59,38 @@ def _inside_body(x, y, boxes, pad=0.1):
     return False
 
 
-def yolo_birdie_candidates(detections):
-    out = []
-    for d in detections:
-        if d["label"].lower() in BIRDIE_LABELS:
-            x, y, w, h = d["box"]
-            out.append((x + w / 2.0, y + h / 2.0, d["conf"] * 255, False))
-    return out
-
-
-def load_tracknet_csv(path):
+def load_tracknet_csv(path, fps=None):
     #this is inlcluding the TrackNet-style CSV -> {frame: (x, y)} for visible frames
-    pts = {}
     with open(path) as f:
-        for row in csv.DictReader(f):
-            row = {k.strip().lower(): v for k, v in row.items()}
-            if int(float(row.get("visibility", 1))) == 1:
-                pts[int(row["frame"])] = (float(row["x"]), float(row["y"]), 255.0, False)
-    return pts
+        rows = [{k.strip().lower(): v for k, v in row.items()} for row in csv.DictReader(f)]
+    # TrackNetV4's predict.py writes one 'Frame' value per group of 3 frames (each value appears
+    # 3 times), so 'Frame' is not the video frame index. When values repeat that way, the row
+    # number is the true 0-based frame index.
+    frames = [int(float(r["frame"])) for r in rows]
+    repeated = len(set(frames)) < 0.6 * len(frames)
+    pts = {}
+    for i, row in enumerate(rows):
+        if int(float(row.get("visibility", 1))) == 1:
+            pts[i if repeated else frames[i]] = (float(row["x"]), float(row["y"]), 255.0, False)
+    return drop_fixed_spots(pts, fps) if fps else pts
+
+
+def drop_fixed_spots(pts, fps, cell=16, min_dwell_s=1.0, min_episodes=3, episode_gap_s=5.0, long_dwell_s=8.0):
+    """Remove 'shuttle' detections that sit on the same spot: a paint junction, a logo on a shirt, a ceiling
+    light, the net post. A real shuttle in flight never stays in one 16 px cell for 8 s in total, and never
+    returns to it in 3 separate episodes (more than 5 s apart) for over a second. Points in such a cell and its
+    neighbours are dropped."""
+    cells = {}
+    for f, p in pts.items():
+        cells.setdefault((int(p[0]) // cell, int(p[1]) // cell), []).append(f)
+    fixed = set()
+    for c, fr in cells.items():
+        fr.sort()
+        episodes = 1 + sum(1 for a, b in zip(fr, fr[1:]) if (b - a) / fps > episode_gap_s)
+        dwell = len(fr) / fps
+        if (dwell >= min_dwell_s and episodes >= min_episodes) or dwell >= long_dwell_s:
+            fixed.update((c[0] + dx, c[1] + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1))
+    return {f: p for f, p in pts.items() if (int(p[0]) // cell, int(p[1]) // cell) not in fixed}
 
 
 class BirdieTracker:

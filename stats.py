@@ -82,10 +82,11 @@ def render_court_map(court, tracks, rallies, px_per_m=50, margin=1.0, title="All
     canvas, to_px = court.map_canvas(px_per_m, margin)
     pts = [(h[1], h[2]) for _, hist in tracks for h in hist]
     canvas = _overlay_heat(canvas, heatmap_grid(pts, court, margin=margin))
-    for a, b in court.lines:                       # redraw lines on top of the heat
-        cv2.line(canvas, to_px(a), to_px(b), (255, 255, 255), 2, cv2.LINE_AA)
+    court.draw_lines(canvas, to_px)                # redraw lines on top of the heat (net stays black)
 
     for r in rallies:
+        if r.get("landing_x_m") is None:           # no trustworthy landing for this rally
+            continue
         p = to_px((r["landing_x_m"], r["landing_y_m"]))
         col = (0, 255, 0) if r["landing_in"] else (0, 0, 255)
         cv2.circle(canvas, p, 7, col, -1)
@@ -110,8 +111,7 @@ def render_court_map(court, tracks, rallies, px_per_m=50, margin=1.0, title="All
 def render_player_heatmap(court, pid, hist, px_per_m=50, margin=1.0):
     canvas, to_px = court.map_canvas(px_per_m, margin)
     canvas = _overlay_heat(canvas, heatmap_grid([(h[1], h[2]) for h in hist], court, margin=margin))
-    for a, b in court.lines:
-        cv2.line(canvas, to_px(a), to_px(b), (255, 255, 255), 2, cv2.LINE_AA)
+    court.draw_lines(canvas, to_px)
     header = np.full((40, canvas.shape[1], 3), 30, np.uint8)
     cv2.putText(header, f"Player {pid}", (10, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
                 player_color(pid), 2)
