@@ -247,6 +247,7 @@ out_*/
 report_assets/
 yolov5su.*
 tracknet.onnx
+*.gif
 
 # scripts for our report
 tools/
@@ -257,3 +258,8 @@ data/
 # model weights are downloaded from the release, not stored in git
 weights/*
 !weights/hog_svm.npy
+# overnight run logs
+logs/
+
+# frames sampled from the final video for labeling
+labeling_final/

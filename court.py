@@ -188,30 +188,49 @@ def parse_corners_arg(text):
     return pts
 
 
+def _calibration_view(frame, pts, mouse, msg, line_alpha=0.1, gap=14):
+    #The frame with the clicked points and a faint crosshair at the mouse. The crosshair has an OPEN centre (a gap
+    #of `gap` px around the mouse), so the exact spot being aimed at, a line intersection, is never covered.
+    view = frame.copy()
+    if mouse is not None and len(pts) < 4:
+        guides = view.copy()
+        h, w = view.shape[:2]
+        mx, my = mouse
+        for a, b in (((0, my), (mx - gap, my)), ((mx + gap, my), (w, my)),
+                     ((mx, 0), (mx, my - gap)), ((mx, my + gap), (mx, h))):
+            cv2.line(guides, a, b, (0, 0, 255), 1)
+        view = cv2.addWeighted(guides, line_alpha, view, 1 - line_alpha, 0)
+    marks = view.copy()
+    for p in pts:
+        cv2.circle(marks, tuple(p), 6, (0, 0, 255), 1)                # a thin ring: the point itself stays visible
+    if len(pts) == 4:                       # the outline only once all 4 are placed: while aiming it would cover the lines
+        cv2.polylines(marks, [np.array(pts)], True, (0, 255, 255), 1)
+    view = cv2.addWeighted(marks, 0.6, view, 0.4, 0)
+    for i, p in enumerate(pts):
+        cv2.putText(view, CORNER_ORDER[i], (p[0] + 10, p[1] - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+    cv2.putText(view, msg, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
+    return view
+
+
 def calibrate_interactive(frame):
     #Click the 4 INNER court corners in order: far-left, far-right, near-right, near-left.
     #r = reset, Enter/space = confirm, Esc = quit.
     pts = []
+    mouse = [None]
     win = "Click court corners (far-left, far-right, near-right, near-left)"
 
     def on_click(event, x, y, *_):
+        mouse[0] = (x, y)
         if event == cv2.EVENT_LBUTTONDOWN and len(pts) < 4:
             pts.append([x, y])
 
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     cv2.setMouseCallback(win, on_click)
     while True:
-        view = frame.copy()
-        for i, p in enumerate(pts):
-            cv2.circle(view, tuple(p), 6, (0, 0, 255), -1)
-            cv2.putText(view, CORNER_ORDER[i], (p[0] + 8, p[1] - 8),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-        if len(pts) > 1:
-            cv2.polylines(view, [np.array(pts)], len(pts) == 4, (0, 255, 255), 2)
         msg = (f"Click: {CORNER_ORDER[len(pts)]}" if len(pts) < 4
                else "Enter = confirm, r = reset")
-        cv2.putText(view, msg, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
-        cv2.imshow(win, view)
+        cv2.imshow(win, _calibration_view(frame, pts, mouse[0], msg))
         key = cv2.waitKey(20) & 0xFF
         if key == ord("r"):
             pts.clear()
