@@ -8,7 +8,7 @@ Analyze badminton players from a single phone video to map their movements, the 
 
 An output video from a short badminton match clip showing player detection
 
-<img width="640" height="360" alt="readme_ex" src="https://github.com/user-attachments/assets/b6c4e297-b3e0-41a9-b7be-b5dfcaaa4b76" />
+<img width="480" height="270" alt="readme_ex" src="https://github.com/user-attachments/assets/a9e699e3-8c3c-4e19-bfb2-316a0ebaf9ff" />
 
 <img width="405" height="840" alt="court_map" src="https://github.com/user-attachments/assets/b1284cfc-ac94-47d2-afd7-2bac308805d7" />
 
@@ -62,7 +62,7 @@ python main.py --video match.MOV --no-video # results only, skip writing the ann
   - We used pretrained weights from TrackNet originally for tennis and trained it further on a personal badminton dataset.
   - Download `tracknet.onnx` from **Releases** page and add it into `weights` folder.
 - Classical
-  - Hog + SVM trained also on personal images, weights provided.
+  - Hog + SVM trained also on personal images, weights provided in `weights folder`.
   - Only works with OpenCV 4
   - window size in `players.py` is strict
 
