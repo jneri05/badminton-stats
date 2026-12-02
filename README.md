@@ -8,9 +8,10 @@ Analyze badminton players from a single phone video to map their movements, the 
 
 An output video from a short badminton match clip showing player detection
 
-(add gif here)
+<img width="640" height="360" alt="readme_ex" src="https://github.com/user-attachments/assets/b6c4e297-b3e0-41a9-b7be-b5dfcaaa4b76" />
 
-(add court png example here)
+<img width="405" height="840" alt="court_map" src="https://github.com/user-attachments/assets/b1284cfc-ac94-47d2-afd7-2bac308805d7" />
+
 
 ## Features
 
@@ -36,7 +37,8 @@ An output video from a short badminton match clip showing player detection
 5. A window opens on the first frame: click the 4 **INNER** court corners in this order: **far-left, far-right, near-right, near-left**, then press Enter. (refer to image below to see correct order to click) They are saved to `<video>_corners.json` so you only click once per video.
 6. Results are saved in `output/<video name>/`.
 
-(add court corners order png here)
+<img width="486" height="924" alt="court_corners" src="https://github.com/user-attachments/assets/2048ef06-80ca-430b-84ee-749314f24697" />
+
 (where bottom half of court is closest court to the camera)
 
 CPU is used for this process. Personal expirements took around 2 hours for an 8 minute video. (other expirements with same inputs were greatly decreased with a better cpu)
